@@ -21,7 +21,9 @@ param (
 
 /!\     This script is intended as a replacement of the Update-PSResource:
 /!\     - to provide more human readable output than the -Verbose option of Update-PSResource
-/!\     - to force install with -SkipPublisherCheck (Authenticode change) because Update-PSResource has not this option
+/!\     - to reinstall when an update fails on an Authenticode change, with -SkipPublisherCheck: PSResourceGet has no -SkipPublisherCheck,
+/!\       so the script runs Install-PSResource -Reinstall -TrustRepository -AcceptLicense without -AuthenticodeCheck
+/!\       (PSResourceGet only checks Authenticode with -AuthenticodeCheck, which the script never passes)
 /!\     - to exclude some modules from the update process
 /!\     - to remove older versions because Update-PSResource does not remove older versions (it only installs a new version in the $env:PSModulePath\<moduleName> and keep the old module)
 /!\     - to provide a simulation mode (no install / uninstall / update, only display what would be done)
@@ -241,6 +243,9 @@ function Remove-LegacyPSResource {
         [string]$GalleryVersion
     )
     
+    # Several versions of the same resource can be passed: take the name from the first one
+    $resourceName = @($Resource)[0].Name
+
     try {
         # $GalleryVersion is the full version string, e.g. '3.1.0' or '3.1.0-preview06'
         $galleryBaseVersion = [version](($GalleryVersion -split '-', 2)[0])
@@ -255,16 +260,16 @@ function Remove-LegacyPSResource {
             # A prerelease and the target share the folder <name>\<version> (3.1.0-preview05 and 3.1.0-preview06 are both in 3.1.0):
             # the install replaces it, and uninstalling the old one would delete the new one.
             if ([version]$oldVersion.Version -eq $galleryBaseVersion) {
-                Write-Host -ForegroundColor Cyan "$($Resource.Name) - Previous version $oldFullVersion is replaced in place by $GalleryVersion (same folder $($oldVersion.Version)), nothing to uninstall"
+                Write-Host -ForegroundColor Cyan "$resourceName - Previous version $oldFullVersion is replaced in place by $GalleryVersion (same folder $($oldVersion.Version)), nothing to uninstall"
                 continue
             }
 
-            Write-Host -ForegroundColor Cyan "$($Resource.Name) - Uninstall previous version" -NoNewline
+            Write-Host -ForegroundColor Cyan "$resourceName - Uninstall previous version" -NoNewline
             Write-Host -ForegroundColor White " ($oldFullVersion)"
             if (-not($SimulationMode)) {
                 try {
                     $uninstallParams = @{
-                        Name        = $Resource.Name
+                        Name        = $resourceName
                         Version     = $oldFullVersion
                         ErrorAction = 'Stop'
                     }
@@ -273,7 +278,7 @@ function Remove-LegacyPSResource {
                         $uninstallParams.Prerelease = $true
                     }
 
-                    if ($Resource.InstalledLocation -notlike "$env:programfiles\*") {
+                    if ($oldVersion.InstalledLocation -notlike "$env:programfiles\*") {
                         # module installed in current user location
                         $uninstallParams.Scope = 'CurrentUser'
                     }
@@ -281,31 +286,31 @@ function Remove-LegacyPSResource {
                     Uninstall-PSResource @uninstallParams
                 }
                 catch {
-                    $installedLocation = Join-Path -Path $oldVersion.InstalledLocation -ChildPath "$($Resource.Name)\$($oldVersion.Version)"
+                    $installedLocation = Join-Path -Path $oldVersion.InstalledLocation -ChildPath "$resourceName\$($oldVersion.Version)"
 
                     if ($psResourceGetIsSupported) {
                         # Not the known OneDrive bug: surface it instead of hiding it behind the fallback.
-                        Write-Warning "$($Resource.Name) - ``Uninstall-PSResource`` failed on PSResourceGet $psResourceGetVersion, which is not the expected behaviour: $($_.Exception.Message)"
+                        Write-Warning "$resourceName - ``Uninstall-PSResource`` failed on PSResourceGet $psResourceGetVersion, which is not the expected behaviour: $($_.Exception.Message)"
                     }
                     else {
-                        Write-Host -ForegroundColor Magenta "$($Resource.Name) - ``Uninstall-PSResource`` failed as expected on PSResourceGet $psResourceGetVersion (< $requiredPSResourceGetVersion): $($_.Exception.Message)"
+                        Write-Host -ForegroundColor Magenta "$resourceName - ``Uninstall-PSResource`` failed as expected on PSResourceGet $psResourceGetVersion (< $requiredPSResourceGetVersion): $($_.Exception.Message)"
                     }
 
-                    Write-Host -ForegroundColor Magenta "$($Resource.Name) - falling back to ``Remove-Item -Recurse -Force``"
+                    Write-Host -ForegroundColor Magenta "$resourceName - falling back to ``Remove-Item -Recurse -Force``"
 
                     if (Test-Path -Path $installedLocation) {
-                        Write-Host -ForegroundColor Cyan "$($Resource.Name) - Remove the folder $installedLocation"
+                        Write-Host -ForegroundColor Cyan "$resourceName - Remove the folder $installedLocation"
                         Remove-Item -Path $installedLocation -Recurse -Force -ErrorAction Stop -ProgressAction SilentlyContinue
                     }
                     else {
-                        Write-Warning "$($Resource.Name) - The folder $installedLocation does not exist, so cannot be removed"
+                        Write-Warning "$resourceName - The folder $installedLocation does not exist, so cannot be removed"
                     }
                 }
             }
         }
     }
     catch {
-        Write-Warning "$($Resource.Name) - $($_.Exception.Message)"
+        Write-Warning "$resourceName - $($_.Exception.Message)"
     }
 }
 
@@ -332,6 +337,26 @@ if ($ExcludedModules) {
     }
 }
 
+function Get-LatestPSResource {
+    <#
+        Returns the highest version among installed versions of one resource (semantic comparison).
+    #>
+    param (
+        [Parameter(Mandatory = $true)]
+        [System.Object[]]$Resource
+    )
+
+    $latest = $null
+
+    foreach ($item in $Resource) {
+        if ($null -eq $latest -or (Compare-PSResourceVersion -ReferenceVersion $item.Version -ReferencePrerelease $item.Prerelease -DifferenceVersion $latest.Version -DifferencePrerelease $latest.Prerelease) -gt 0) {
+            $latest = $item
+        }
+    }
+
+    return $latest
+}
+
 function Get-PrereleaseResourceName {
     <#
         Returns the names whose latest installed version is a prerelease. Only these are compared
@@ -347,13 +372,7 @@ function Get-PrereleaseResourceName {
     $names = @()
 
     foreach ($group in ($Resource | Where-Object { $_ } | Group-Object -Property Name)) {
-        $latest = $null
-
-        foreach ($item in $group.Group) {
-            if ($null -eq $latest -or (Compare-PSResourceVersion -ReferenceVersion $item.Version -ReferencePrerelease $item.Prerelease -DifferenceVersion $latest.Version -DifferencePrerelease $latest.Prerelease) -gt 0) {
-                $latest = $item
-            }
-        }
+        $latest = Get-LatestPSResource -Resource $group.Group
 
         if (-not [string]::IsNullOrWhiteSpace($latest.Prerelease)) {
             $names += $group.Name
@@ -367,19 +386,14 @@ $prereleaseModuleNames = @(Get-PrereleaseResourceName -Resource @($modules))
 
 $moduleGalleryCache = Resolve-GalleryResource -Name @($modules.Name) -PrereleaseName $prereleaseModuleNames -ThrottleLimit $ThrottleLimit
 
-foreach ($module in $modules) {
-    $moduleName = $module.Name
+# Get-PSResource returns one object per installed version: handle each module once, from its latest installed version
+foreach ($moduleGroup in ($modules | Where-Object { $_ } | Group-Object -Property Name)) {
+    $moduleName = $moduleGroup.Name
+    $moduleVersions = @($moduleGroup.Group)
+    $module = Get-LatestPSResource -Resource $moduleVersions
+    $currentVersion = $module.Version
+    $currentFullVersion = Get-PSResourceFullVersion -Version $currentVersion -Prerelease $module.Prerelease
 
-    $currentVersion = $null
-	
-    try {
-        $currentVersion = $module.Version
-    }
-    catch {
-        Write-Warning "$moduleName - $($_.Exception.Message)"
-        continue
-    }
-	
     $moduleLookup = $moduleGalleryCache[$moduleName]
 
     if ($null -eq $moduleLookup -or $null -eq $moduleLookup.Info) {
@@ -388,9 +402,7 @@ foreach ($module in $modules) {
     }
 
     $moduleGalleryInfo = $moduleLookup.Info
-    $moduleGalleryVersion = $moduleGalleryInfo.Version
     $moduleGalleryFullVersion = Get-PSResourceFullVersion -Version $moduleGalleryInfo.Version -Prerelease $moduleGalleryInfo.Prerelease
-    $currentFullVersion = Get-PSResourceFullVersion -Version $currentVersion -Prerelease $module.Prerelease
 
     # Pinned version for Install/Update-PSResource: needed to reach a prerelease, and to leave one for the stable of the same version
     $moduleVersionParams = @{}
@@ -407,111 +419,90 @@ foreach ($module in $modules) {
         }
     }
 
-    $versionComparison = $null
+    if ($moduleVersions.Count -gt 1) {
+        $installedFullVersions = foreach ($moduleVersion in $moduleVersions) {
+            Get-PSResourceFullVersion -Version $moduleVersion.Version -Prerelease $moduleVersion.Prerelease
+        }
 
-    if ($null -ne $currentVersion) {
-        $versionComparison = Compare-PSResourceVersion -ReferenceVersion $currentVersion -ReferencePrerelease $module.Prerelease -DifferenceVersion $moduleGalleryInfo.Version -DifferencePrerelease $moduleGalleryInfo.Prerelease
+        Write-Host -ForegroundColor Yellow "$moduleName is installed in $($moduleVersions.Count) versions:" -NoNewline
+        Write-Host -ForegroundColor White " $($installedFullVersions -join ' | ')"
     }
+
+    $versionComparison = Compare-PSResourceVersion -ReferenceVersion $currentVersion -ReferencePrerelease $module.Prerelease -DifferenceVersion $moduleGalleryInfo.Version -DifferencePrerelease $moduleGalleryInfo.Prerelease
 
     # Convert published date to YYYY/MM/DD HH:MM:SS format
     $publishedDate = [datetime]$moduleGalleryInfo.PublishedDate
     $publishedDate = $publishedDate.ToString('yyyy/MM/dd HH:mm:ss')
 
-    if ($null -eq $currentVersion) {
-        Write-Host -ForegroundColor Cyan "$moduleName - Install from PowerShellGallery version $moduleGalleryFullVersion - Release date: $publishedDate"
-
-        if (-not($SimulationMode)) {
-            try {
-                if ($module.InstalledLocation -like "$env:programfiles\*") {
-                    Install-PSResource -Name $moduleName @moduleVersionParams -Force -ErrorAction Stop
-                }
-                else {
-                    Write-Host -ForegroundColor Cyan "Install $moduleName in CurrentUser scope because the module is installed in $($module.InstalledLocation)"
-                    Install-PSResource -Name $moduleName @moduleVersionParams -Scope CurrentUser -Force -ErrorAction Stop
-                }
-            }
-            catch {
-                Write-Warning "$moduleName - $($_.Exception.Message)"
-            }
-        }
-    }
-    elseif ($versionComparison -eq 0) {
+    if ($versionComparison -eq 0) {
         Write-Host -ForegroundColor Green "$moduleName - already in latest version: " -NoNewline
         Write-Host -ForegroundColor White "$currentFullVersion" -NoNewline
         Write-Host -ForegroundColor Green ' - Release date:' -NoNewline
         Write-Host -ForegroundColor White " $publishedDate"
-    }
-    elseif ($currentVersion.count -gt 1) {
-        Write-Host -ForegroundColor Yellow "$moduleName is installed in $($currentVersion.count) versions:" -NoNewline
-        Write-Host -ForegroundColor White " $($currentVersion -join ' | ')"
-        Write-Host -ForegroundColor Cyan "$moduleName - Uninstall previous $moduleName version(s) below the latest version" -NoNewline
-        Write-Host -ForegroundColor White " ($moduleGalleryFullVersion)"
 
-        Remove-LegacyPSResource -Resource $module -GalleryVersion $moduleGalleryFullVersion
-
-        # Check again the current Version as we uninstalled some old versions
-        $currentVersion = (Get-PSResource -Name $moduleName).Version
-
-        if ($moduleGalleryVersion -ne $currentVersion) {
-            Write-Host -ForegroundColor Cyan "$moduleName - Install from PowerShellGallery version" -NoNewline
-            Write-Host -ForegroundColor White " $moduleGalleryFullVersion" -NoNewline
-            Write-Host -ForegroundColor Cyan ' - Release date:' -NoNewline
-            Write-Host -ForegroundColor White " $publishedDate"
-
-            if (-not($SimulationMode)) {
-                try {
-                    if ($module.InstalledLocation -like "$env:programfiles\*") {
-                        Install-PSResource -Name $moduleName @moduleVersionParams -Force -ErrorAction Stop
-                    }
-                    else {
-                        Write-Host -ForegroundColor Cyan "Install $moduleName in CurrentUser scope because the module is installed in $($module.InstalledLocation)"
-                        Install-PSResource -Name $moduleName @moduleVersionParams -Scope CurrentUser -Force -ErrorAction Stop
-                    }
-
-                    Remove-LegacyPSResource -Resource $module -GalleryVersion $moduleGalleryFullVersion
-                }
-                catch {
-                    Write-Warning "$moduleName - $($_.Exception.Message)"
-                }
-            }
+        if ($moduleVersions.Count -gt 1) {
+            Write-Host -ForegroundColor Cyan "$moduleName - Uninstall previous $moduleName version(s) below the latest version" -NoNewline
+            Write-Host -ForegroundColor White " ($currentFullVersion)"
+            Remove-LegacyPSResource -Resource $moduleVersions -GalleryVersion $currentFullVersion
         }
     }
     # https://invoke-thebrain.com/2018/12/comparing-version-numbers-powershell/
     elseif ($versionComparison -gt 0) {
         Write-Host -ForegroundColor Yellow "$moduleName - the current version $currentFullVersion is newer than the version available on PowerShell Gallery $moduleGalleryFullVersion (Release date: $publishedDate). Sometimes happens when you install a module from another repository or via .exe/.msi or if you change the version number manually."
+
+        if ($moduleVersions.Count -gt 1) {
+            Write-Host -ForegroundColor Cyan "$moduleName - Uninstall previous $moduleName version(s) below the latest installed version" -NoNewline
+            Write-Host -ForegroundColor White " ($currentFullVersion)"
+            Remove-LegacyPSResource -Resource $moduleVersions -GalleryVersion $currentFullVersion
+        }
     }
-    elseif ($versionComparison -lt 0) {
+    else {
         Write-Host -ForegroundColor Cyan "$moduleName - Update from PowerShellGallery version" -NoNewline
         Write-Host -ForegroundColor White " $currentFullVersion -> $moduleGalleryFullVersion" -NoNewline
         Write-Host -ForegroundColor Cyan ' - Release date:' -NoNewline
         Write-Host -ForegroundColor White " $publishedDate"
-        
-        if (-not($SimulationMode)) {
+
+        if ($SimulationMode) {
+            # Show the cleanup that would follow the update
+            Remove-LegacyPSResource -Resource $moduleVersions -GalleryVersion $moduleGalleryFullVersion
+        }
+        else {
             try {
                 Update-PSResource -Name $moduleName @moduleVersionParams -Force -ErrorAction Stop
-                Remove-LegacyPSResource -Resource $module -GalleryVersion $moduleGalleryFullVersion
+                Remove-LegacyPSResource -Resource $moduleVersions -GalleryVersion $moduleGalleryFullVersion
             }
             catch {
+                # PSResourceGet only checks Authenticode with -AuthenticodeCheck (Windows), which this script never passes,
+                # so this mostly concerns repositories or policies enforcing signature checks.
                 if ($_.Exception.Message -match 'Authenticode') {
                     Write-Host -ForegroundColor Yellow "$moduleName - The module certificate used by the creator is either changed since the last module install or the module sign status has changed."
 
                     if ($SkipPublisherCheck.IsPresent) {
                         Write-Host -ForegroundColor Cyan "$moduleName - SkipPublisherCheck Parameter is present, so install will run without Authenticode check"
                         Write-Host -ForegroundColor Cyan "$moduleName - Install from PowerShellGallery version $moduleGalleryFullVersion - Release date: $publishedDate"
+
+                        # Install-PSResource has no -Force / -SkipPublisherCheck: -TrustRepository and -AcceptLicense skip the prompts
+                        # (what -Force does for Update-PSResource), -Reinstall overwrites, and leaving out -AuthenticodeCheck skips the signature check.
+                        $installParams = @{
+                            Name            = $moduleName
+                            TrustRepository = $true
+                            AcceptLicense   = $true
+                            Reinstall       = $true
+                            ErrorAction     = 'Stop'
+                        }
+
+                        if ($module.InstalledLocation -notlike "$env:programfiles\*") {
+                            Write-Host -ForegroundColor Cyan "Install $moduleName in CurrentUser scope because the module is installed in $($module.InstalledLocation)"
+                            $installParams.Scope = 'CurrentUser'
+                        }
+
                         try {
-                            if ($module.InstalledLocation -like "$env:programfiles\*") {
-                                Install-PSResource -Name $moduleName @moduleVersionParams -Force -SkipPublisherCheck -ErrorAction Stop
-                            }
-                            else {
-                                Write-Host -ForegroundColor Cyan "Install $moduleName in CurrentUser scope because the module is installed in $($module.InstalledLocation)"
-                                Install-PSResource -Name $moduleName @moduleVersionParams -Scope CurrentUser -Force -SkipPublisherCheck -ErrorAction Stop
-                            }
+                            Install-PSResource @installParams @moduleVersionParams
+                            Remove-LegacyPSResource -Resource $moduleVersions -GalleryVersion $moduleGalleryFullVersion
                         }
                         catch {
-                            Write-Warning "$module - $($_.Exception.Message)"
+                            Write-Warning "$moduleName - $($_.Exception.Message)"
                         }
-                    
-                        Remove-LegacyPSResource -Resource $module -GalleryVersion $moduleGalleryFullVersion
                     }
                     else {
                         Write-Warning "$moduleName - If you want to update this module, run again with -SkipPublisherCheck switch, but please keep in mind the security risk"
