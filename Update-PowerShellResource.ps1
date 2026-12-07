@@ -91,11 +91,92 @@ function Get-ExclusionMatch {
     return $Pattern | Where-Object { $Name -eq $_ -or $Name -like $_ } | Select-Object -First 1
 }
 
+function Get-PSResourceFullVersion {
+    <#
+        PSResourceGet stores the version (3.1.0) and the prerelease label (preview05) in two
+        properties. Returns the full version string, e.g. '3.1.0-preview05'.
+    #>
+    param (
+        [Parameter(Mandatory = $true)]
+        [AllowNull()]
+        [System.Object]$Version,
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$Prerelease
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Prerelease)) {
+        return "$Version"
+    }
+
+    return "$Version-$Prerelease"
+}
+
+function Compare-PSResourceVersion {
+    <#
+        Semantic comparison of two PSResourceGet versions. Returns -1, 0 or 1.
+        - [version] first (supports the 4-part versions [semver] rejects, e.g. 1.0.0.1)
+        - same [version]: a stable beats any prerelease
+        - two prereleases: labels compared with the SemVer rules of [semver] (preview06 > preview05)
+    #>
+    param (
+        [Parameter(Mandatory = $true)]
+        [version]$ReferenceVersion,
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$ReferencePrerelease,
+        [Parameter(Mandatory = $true)]
+        [version]$DifferenceVersion,
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$DifferencePrerelease
+    )
+
+    # 3.1 and 3.1.0.0 are the same version: [version] sees the missing parts as -1, so normalize them
+    $referenceNormalized = [version]::new($ReferenceVersion.Major, $ReferenceVersion.Minor, [Math]::Max($ReferenceVersion.Build, 0), [Math]::Max($ReferenceVersion.Revision, 0))
+    $differenceNormalized = [version]::new($DifferenceVersion.Major, $DifferenceVersion.Minor, [Math]::Max($DifferenceVersion.Build, 0), [Math]::Max($DifferenceVersion.Revision, 0))
+
+    $versionComparison = $referenceNormalized.CompareTo($differenceNormalized)
+
+    if ($versionComparison -ne 0) {
+        return [Math]::Sign($versionComparison)
+    }
+
+    $referenceIsPrerelease = -not [string]::IsNullOrWhiteSpace($ReferencePrerelease)
+    $differenceIsPrerelease = -not [string]::IsNullOrWhiteSpace($DifferencePrerelease)
+
+    if (-not $referenceIsPrerelease -and -not $differenceIsPrerelease) {
+        return 0
+    }
+
+    if (-not $referenceIsPrerelease) {
+        return 1
+    }
+
+    if (-not $differenceIsPrerelease) {
+        return -1
+    }
+
+    try {
+        # Same base version for both: only the prerelease labels drive the comparison
+        $referenceSemver = [System.Management.Automation.SemanticVersion]::new(0, 0, 0, $ReferencePrerelease)
+        $differenceSemver = [System.Management.Automation.SemanticVersion]::new(0, 0, 0, $DifferencePrerelease)
+        $labelComparison = $referenceSemver.CompareTo($differenceSemver)
+    }
+    catch {
+        # Label not valid for SemVer: fall back to an ordinal comparison
+        $labelComparison = [string]::CompareOrdinal($ReferencePrerelease, $DifferencePrerelease)
+    }
+
+    return [Math]::Sign($labelComparison)
+}
+
 function Resolve-GalleryResource {
     <#
         Queries the PowerShell Gallery for every requested name, in parallel, and returns a
         hashtable keyed by resource name. Each value holds the gallery object or the error
         message, so the sequential loops below can consume it without any network call.
+        Names listed in PrereleaseName are looked up with -Prerelease (newest version including prereleases).
     #>
     param (
         [Parameter(Mandatory = $true)]
@@ -103,6 +184,9 @@ function Resolve-GalleryResource {
         [AllowEmptyString()]
         [AllowNull()]
         [string[]]$Name,
+        [AllowEmptyCollection()]
+        [AllowNull()]
+        [string[]]$PrereleaseName = @(),
         [Parameter(Mandatory = $true)]
         [int]$ThrottleLimit
     )
@@ -119,11 +203,22 @@ function Resolve-GalleryResource {
 
     Write-Host -ForegroundColor Cyan "Query the PowerShell Gallery for $($uniqueNames.Count) resource(s) with a throttle limit of $ThrottleLimit"
 
+    $prereleaseNames = @($PrereleaseName)
+
     $lookups = $uniqueNames | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
         try {
+            $findParams = @{
+                Name        = $_
+                ErrorAction = 'Stop'
+            }
+
+            if ($using:prereleaseNames -contains $_) {
+                $findParams.Prerelease = $true
+            }
+
             # Select-Object -First 1: a resource registered in several repositories returns
             # more than one object, which breaks the [version] casts done by the callers.
-            $found = Find-PSResource -Name $_ -ErrorAction Stop | Select-Object -First 1
+            $found = Find-PSResource @findParams | Select-Object -First 1
             [PSCustomObject]@{ Name = $_; Info = $found; Error = $null }
         }
         catch {
@@ -147,20 +242,43 @@ function Remove-LegacyPSResource {
     )
     
     try {
-        $oldVersions = $Resource | Where-Object { $_.Version -ne $GalleryVersion }
+        # $GalleryVersion is the full version string, e.g. '3.1.0' or '3.1.0-preview06'
+        $galleryBaseVersion = [version](($GalleryVersion -split '-', 2)[0])
 
-        foreach ($oldVersion in $oldVersions) {
+        foreach ($oldVersion in $Resource) {
+            $oldFullVersion = Get-PSResourceFullVersion -Version $oldVersion.Version -Prerelease $oldVersion.Prerelease
+
+            if ($oldFullVersion -eq $GalleryVersion) {
+                continue
+            }
+
+            # A prerelease and the target share the folder <name>\<version> (3.1.0-preview05 and 3.1.0-preview06 are both in 3.1.0):
+            # the install replaces it, and uninstalling the old one would delete the new one.
+            if ([version]$oldVersion.Version -eq $galleryBaseVersion) {
+                Write-Host -ForegroundColor Cyan "$($Resource.Name) - Previous version $oldFullVersion is replaced in place by $GalleryVersion (same folder $($oldVersion.Version)), nothing to uninstall"
+                continue
+            }
+
             Write-Host -ForegroundColor Cyan "$($Resource.Name) - Uninstall previous version" -NoNewline
-            Write-Host -ForegroundColor White " ($($oldVersion.Version))"
+            Write-Host -ForegroundColor White " ($oldFullVersion)"
             if (-not($SimulationMode)) {
                 try {
-                    if ($Resource.InstalledLocation -like "$env:programfiles\*") {
-                        Uninstall-PSResource -Name $($Resource.Name) -Version $oldVersion.Version -ErrorAction Stop
+                    $uninstallParams = @{
+                        Name        = $Resource.Name
+                        Version     = $oldFullVersion
+                        ErrorAction = 'Stop'
                     }
-                    else {
+
+                    if (-not [string]::IsNullOrWhiteSpace($oldVersion.Prerelease)) {
+                        $uninstallParams.Prerelease = $true
+                    }
+
+                    if ($Resource.InstalledLocation -notlike "$env:programfiles\*") {
                         # module installed in current user location
-                        Uninstall-PSResource -Name $($Resource.Name) -Version $oldVersion.Version -Scope CurrentUser -ErrorAction Stop
+                        $uninstallParams.Scope = 'CurrentUser'
                     }
+
+                    Uninstall-PSResource @uninstallParams
                 }
                 catch {
                     $installedLocation = Join-Path -Path $oldVersion.InstalledLocation -ChildPath "$($Resource.Name)\$($oldVersion.Version)"
@@ -214,7 +332,40 @@ if ($ExcludedModules) {
     }
 }
 
-$moduleGalleryCache = Resolve-GalleryResource -Name @($modules.Name) -ThrottleLimit $ThrottleLimit
+function Get-PrereleaseResourceName {
+    <#
+        Returns the names whose latest installed version is a prerelease. Only these are compared
+        with the newest gallery version including prereleases: a stable install stays on stables.
+    #>
+    param (
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [AllowNull()]
+        [System.Object[]]$Resource
+    )
+
+    $names = @()
+
+    foreach ($group in ($Resource | Where-Object { $_ } | Group-Object -Property Name)) {
+        $latest = $null
+
+        foreach ($item in $group.Group) {
+            if ($null -eq $latest -or (Compare-PSResourceVersion -ReferenceVersion $item.Version -ReferencePrerelease $item.Prerelease -DifferenceVersion $latest.Version -DifferencePrerelease $latest.Prerelease) -gt 0) {
+                $latest = $item
+            }
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($latest.Prerelease)) {
+            $names += $group.Name
+        }
+    }
+
+    return $names
+}
+
+$prereleaseModuleNames = @(Get-PrereleaseResourceName -Resource @($modules))
+
+$moduleGalleryCache = Resolve-GalleryResource -Name @($modules.Name) -PrereleaseName $prereleaseModuleNames -ThrottleLimit $ThrottleLimit
 
 foreach ($module in $modules) {
     $moduleName = $module.Name
@@ -237,18 +388,29 @@ foreach ($module in $modules) {
     }
 
     $moduleGalleryInfo = $moduleLookup.Info
-	
-    # $current version can also be a version follow by -preview
-    if ($currentVersion -like '*-preview') {
-        Write-Warning 'The module installed is a preview version, it will not tested by this script'
+    $moduleGalleryVersion = $moduleGalleryInfo.Version
+    $moduleGalleryFullVersion = Get-PSResourceFullVersion -Version $moduleGalleryInfo.Version -Prerelease $moduleGalleryInfo.Prerelease
+    $currentFullVersion = Get-PSResourceFullVersion -Version $currentVersion -Prerelease $module.Prerelease
+
+    # Pinned version for Install/Update-PSResource: needed to reach a prerelease, and to leave one for the stable of the same version
+    $moduleVersionParams = @{}
+
+    if ($prereleaseModuleNames -contains $moduleName) {
+        Write-Host -ForegroundColor Magenta "$moduleName - prerelease installed: " -NoNewline
+        Write-Host -ForegroundColor White "$currentFullVersion" -NoNewline
+        Write-Host -ForegroundColor Magenta ' - compared with the newest PowerShell Gallery version including prereleases:' -NoNewline
+        Write-Host -ForegroundColor White " $moduleGalleryFullVersion"
+
+        $moduleVersionParams = @{
+            Version    = $moduleGalleryFullVersion
+            Prerelease = $true
+        }
     }
 
-    if ($moduleGalleryInfo.Version -like '*-preview') {
-        Write-Warning 'The module in PowerShell Gallery is a preview version, it will not tested bt this script'
-        continue
-    }
-    else {
-        $moduleGalleryVersion = $moduleGalleryInfo.Version
+    $versionComparison = $null
+
+    if ($null -ne $currentVersion) {
+        $versionComparison = Compare-PSResourceVersion -ReferenceVersion $currentVersion -ReferencePrerelease $module.Prerelease -DifferenceVersion $moduleGalleryInfo.Version -DifferencePrerelease $moduleGalleryInfo.Prerelease
     }
 
     # Convert published date to YYYY/MM/DD HH:MM:SS format
@@ -256,16 +418,16 @@ foreach ($module in $modules) {
     $publishedDate = $publishedDate.ToString('yyyy/MM/dd HH:mm:ss')
 
     if ($null -eq $currentVersion) {
-        Write-Host -ForegroundColor Cyan "$moduleName - Install from PowerShellGallery version $($moduleGalleryInfo.Version) - Release date: $publishedDate"
+        Write-Host -ForegroundColor Cyan "$moduleName - Install from PowerShellGallery version $moduleGalleryFullVersion - Release date: $publishedDate"
 
         if (-not($SimulationMode)) {
             try {
                 if ($module.InstalledLocation -like "$env:programfiles\*") {
-                    Install-PSResource -Name $moduleName -Force -ErrorAction Stop
+                    Install-PSResource -Name $moduleName @moduleVersionParams -Force -ErrorAction Stop
                 }
                 else {
                     Write-Host -ForegroundColor Cyan "Install $moduleName in CurrentUser scope because the module is installed in $($module.InstalledLocation)"
-                    Install-PSResource -Name $moduleName -Scope CurrentUser -Force -ErrorAction Stop
+                    Install-PSResource -Name $moduleName @moduleVersionParams -Scope CurrentUser -Force -ErrorAction Stop
                 }
             }
             catch {
@@ -273,9 +435,9 @@ foreach ($module in $modules) {
             }
         }
     }
-    elseif ($moduleGalleryInfo.Version -eq $currentVersion) {
+    elseif ($versionComparison -eq 0) {
         Write-Host -ForegroundColor Green "$moduleName - already in latest version: " -NoNewline
-        Write-Host -ForegroundColor White "$currentVersion" -NoNewline
+        Write-Host -ForegroundColor White "$currentFullVersion" -NoNewline
         Write-Host -ForegroundColor Green ' - Release date:' -NoNewline
         Write-Host -ForegroundColor White " $publishedDate"
     }
@@ -283,30 +445,30 @@ foreach ($module in $modules) {
         Write-Host -ForegroundColor Yellow "$moduleName is installed in $($currentVersion.count) versions:" -NoNewline
         Write-Host -ForegroundColor White " $($currentVersion -join ' | ')"
         Write-Host -ForegroundColor Cyan "$moduleName - Uninstall previous $moduleName version(s) below the latest version" -NoNewline
-        Write-Host -ForegroundColor White " ($($moduleGalleryInfo.Version))"
+        Write-Host -ForegroundColor White " ($moduleGalleryFullVersion)"
 
-        Remove-LegacyPSResource -Resource $module -GalleryVersion $moduleGalleryInfo.Version
+        Remove-LegacyPSResource -Resource $module -GalleryVersion $moduleGalleryFullVersion
 
         # Check again the current Version as we uninstalled some old versions
         $currentVersion = (Get-PSResource -Name $moduleName).Version
 
         if ($moduleGalleryVersion -ne $currentVersion) {
             Write-Host -ForegroundColor Cyan "$moduleName - Install from PowerShellGallery version" -NoNewline
-            Write-Host -ForegroundColor White " $($moduleGalleryInfo.Version)" -NoNewline
+            Write-Host -ForegroundColor White " $moduleGalleryFullVersion" -NoNewline
             Write-Host -ForegroundColor Cyan ' - Release date:' -NoNewline
             Write-Host -ForegroundColor White " $publishedDate"
 
             if (-not($SimulationMode)) {
                 try {
                     if ($module.InstalledLocation -like "$env:programfiles\*") {
-                        Install-PSResource -Name $moduleName -Force -ErrorAction Stop
+                        Install-PSResource -Name $moduleName @moduleVersionParams -Force -ErrorAction Stop
                     }
                     else {
                         Write-Host -ForegroundColor Cyan "Install $moduleName in CurrentUser scope because the module is installed in $($module.InstalledLocation)"
-                        Install-PSResource -Name $moduleName -Scope CurrentUser -Force -ErrorAction Stop
+                        Install-PSResource -Name $moduleName @moduleVersionParams -Scope CurrentUser -Force -ErrorAction Stop
                     }
 
-                    Remove-LegacyPSResource -Resource $module -GalleryVersion $moduleGalleryInfo.Version
+                    Remove-LegacyPSResource -Resource $module -GalleryVersion $moduleGalleryFullVersion
                 }
                 catch {
                     Write-Warning "$moduleName - $($_.Exception.Message)"
@@ -315,19 +477,19 @@ foreach ($module in $modules) {
         }
     }
     # https://invoke-thebrain.com/2018/12/comparing-version-numbers-powershell/
-    elseif ([version]$currentVersion -gt [version]$moduleGalleryVersion) {
-        Write-Host -ForegroundColor Yellow "$moduleName - the current version $currentVersion is newer than the version available on PowerShell Gallery $($moduleGalleryInfo.Version) (Release date: $publishedDate). Sometimes happens when you install a module from another repository or via .exe/.msi or if you change the version number manually."
+    elseif ($versionComparison -gt 0) {
+        Write-Host -ForegroundColor Yellow "$moduleName - the current version $currentFullVersion is newer than the version available on PowerShell Gallery $moduleGalleryFullVersion (Release date: $publishedDate). Sometimes happens when you install a module from another repository or via .exe/.msi or if you change the version number manually."
     }
-    elseif ([version]$currentVersion -lt [version]$moduleGalleryVersion) {
+    elseif ($versionComparison -lt 0) {
         Write-Host -ForegroundColor Cyan "$moduleName - Update from PowerShellGallery version" -NoNewline
-        Write-Host -ForegroundColor White " $currentVersion -> $($moduleGalleryInfo.Version)" -NoNewline
+        Write-Host -ForegroundColor White " $currentFullVersion -> $moduleGalleryFullVersion" -NoNewline
         Write-Host -ForegroundColor Cyan ' - Release date:' -NoNewline
         Write-Host -ForegroundColor White " $publishedDate"
         
         if (-not($SimulationMode)) {
             try {
-                Update-PSResource -Name $moduleName -Force -ErrorAction Stop
-                Remove-LegacyPSResource -Resource $module -GalleryVersion $moduleGalleryInfo.Version
+                Update-PSResource -Name $moduleName @moduleVersionParams -Force -ErrorAction Stop
+                Remove-LegacyPSResource -Resource $module -GalleryVersion $moduleGalleryFullVersion
             }
             catch {
                 if ($_.Exception.Message -match 'Authenticode') {
@@ -335,21 +497,21 @@ foreach ($module in $modules) {
 
                     if ($SkipPublisherCheck.IsPresent) {
                         Write-Host -ForegroundColor Cyan "$moduleName - SkipPublisherCheck Parameter is present, so install will run without Authenticode check"
-                        Write-Host -ForegroundColor Cyan "$moduleName - Install from PowerShellGallery version $($moduleGalleryInfo.Version) - Release date: $publishedDate"
+                        Write-Host -ForegroundColor Cyan "$moduleName - Install from PowerShellGallery version $moduleGalleryFullVersion - Release date: $publishedDate"
                         try {
                             if ($module.InstalledLocation -like "$env:programfiles\*") {
-                                Install-PSResource -Name $moduleName -Force -SkipPublisherCheck -ErrorAction Stop
+                                Install-PSResource -Name $moduleName @moduleVersionParams -Force -SkipPublisherCheck -ErrorAction Stop
                             }
                             else {
                                 Write-Host -ForegroundColor Cyan "Install $moduleName in CurrentUser scope because the module is installed in $($module.InstalledLocation)"
-                                Install-PSResource -Name $moduleName -Scope CurrentUser -Force -SkipPublisherCheck -ErrorAction Stop
+                                Install-PSResource -Name $moduleName @moduleVersionParams -Scope CurrentUser -Force -SkipPublisherCheck -ErrorAction Stop
                             }
                         }
                         catch {
                             Write-Warning "$module - $($_.Exception.Message)"
                         }
                     
-                        Remove-LegacyPSResource -Resource $module -GalleryVersion $moduleGalleryInfo.Version
+                        Remove-LegacyPSResource -Resource $module -GalleryVersion $moduleGalleryFullVersion
                     }
                     else {
                         Write-Warning "$moduleName - If you want to update this module, run again with -SkipPublisherCheck switch, but please keep in mind the security risk"
@@ -372,7 +534,9 @@ else {
     $scripts = Get-PSResource | Where-Object Type -eq 'Script'
 }
 
-$scriptGalleryCache = Resolve-GalleryResource -Name @($scripts.Name) -ThrottleLimit $ThrottleLimit
+$prereleaseScriptNames = @(Get-PrereleaseResourceName -Resource @($scripts))
+
+$scriptGalleryCache = Resolve-GalleryResource -Name @($scripts.Name) -PrereleaseName $prereleaseScriptNames -ThrottleLimit $ThrottleLimit
 
 foreach ($script in $scripts) {
     $scriptLookup = $scriptGalleryCache[$script.Name]
@@ -383,24 +547,44 @@ foreach ($script in $scripts) {
     }
 
     $scriptCurrentVersion = $scriptLookup.Info
+    $scriptGalleryFullVersion = Get-PSResourceFullVersion -Version $scriptCurrentVersion.Version -Prerelease $scriptCurrentVersion.Prerelease
+    $scriptInstalledFullVersion = Get-PSResourceFullVersion -Version $script.Version -Prerelease $script.Prerelease
 
-    if ($scriptCurrentVersion.Version -like '*-preview') {
-        Write-Warning 'The script module in PowerShell Gallery is a preview version, it will not tested bt this script'
-        continue
+    $scriptUpdateParams = @{
+        Name  = $script.Name
+        Force = $true
     }
-    elseif ([version]$scriptCurrentVersion.Version -ne [version]$script.Version) {
+
+    if ($prereleaseScriptNames -contains $script.Name) {
+        Write-Host -ForegroundColor Magenta "(script) $($script.Name) - prerelease installed: " -NoNewline
+        Write-Host -ForegroundColor White "$scriptInstalledFullVersion" -NoNewline
+        Write-Host -ForegroundColor Magenta ' - compared with the newest PowerShell Gallery version including prereleases:' -NoNewline
+        Write-Host -ForegroundColor White " $scriptGalleryFullVersion"
+
+        $scriptUpdateParams.Version = $scriptGalleryFullVersion
+        $scriptUpdateParams.Prerelease = $true
+    }
+
+    $scriptComparison = Compare-PSResourceVersion -ReferenceVersion $script.Version -ReferencePrerelease $script.Prerelease -DifferenceVersion $scriptCurrentVersion.Version -DifferencePrerelease $scriptCurrentVersion.Prerelease
+
+    if ($scriptComparison -ne 0) {
         if ($script.InstalledLocation -like "$env:programfiles\*") {
             Write-Host -ForegroundColor Cyan "(script) $($script.Name) - Update from PowerShellGallery version with AllUsers scope" -NoNewline
-            Update-PSResource -Name $script.Name -Force
         }
         else {
             Write-Host -ForegroundColor Cyan "(script) $($script.Name) - Update from PowerShellGallery version with CurrentUser scope" -NoNewline
-            Update-PSResource -Name $script.Name -Scope CurrentUser -Force
+            $scriptUpdateParams.Scope = 'CurrentUser'
+        }
+
+        Write-Host -ForegroundColor White " $scriptInstalledFullVersion -> $scriptGalleryFullVersion"
+
+        if (-not($SimulationMode)) {
+            Update-PSResource @scriptUpdateParams
         }
     }
     else {
         Write-Host -ForegroundColor Green "(script) $($script.Name) - already in latest version: " -NoNewline
-        Write-Host -ForegroundColor White "$($script.Version)" -NoNewline
+        Write-Host -ForegroundColor White "$scriptInstalledFullVersion" -NoNewline
         Write-Host -ForegroundColor Green ' - Release date:' -NoNewline
         $scriptPublishedDate = [datetime]$scriptCurrentVersion.PublishedDate
         $scriptPublishedDate = $scriptPublishedDate.ToString('yyyy/MM/dd HH:mm:ss')
